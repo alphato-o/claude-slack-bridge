@@ -1,0 +1,14 @@
+{
+  "#your-channel-name": "/path/to/project",
+
+  "#another-channel": "/path/to/another-project",
+
+  "D0123456789": {
+    "path": "/path/to/skill-workspace",
+    "plugin_dir": "/path/to/skill-root"
+  },
+
+  "C012AB3CD45": {
+    "path": "/path/to/project"
+  }
+}
