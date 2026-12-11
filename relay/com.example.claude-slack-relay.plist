@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Copy to ~/Library/LaunchAgents, replace /PATH, then: launchctl bootstrap gui/$(id -u) <file> -->
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.claude-slack-relay</string>
+  <key>ProgramArguments</key><array>
+    <string>/PATH/relay/.venv/bin/python</string>
+    <string>/PATH/relay/relay.py</string>
+    <string>--config</string><string>/PATH/config.json</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>15</integer>
+  <key>StandardOutPath</key><string>/PATH/relay.log</string>
+  <key>StandardErrorPath</key><string>/PATH/relay.log</string>
+</dict></plist>

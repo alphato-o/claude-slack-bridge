@@ -36,6 +36,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import slack_files
+
 logger = logging.getLogger(__name__)
 
 # Flow-B runs are real work that can legitimately take 30–60+ min, so we do NOT
@@ -46,6 +48,10 @@ logger = logging.getLogger(__name__)
 IDLE_TIMEOUT = int(os.getenv("FLOW_B_IDLE_TIMEOUT", "1200"))   # 20 min of silence
 MAX_RUNTIME = int(os.getenv("FLOW_B_MAX_RUNTIME", "14400"))    # 4 h hard cap
 WATCHDOG_INTERVAL = 15  # how often the watchdog checks (seconds)
+
+# Engine: "cli" spawns `claude -p` and parses stream-json (default, battle-tested);
+# "sdk" uses the in-process Claude Agent SDK (typed messages, no JSON parsing).
+CLAUDE_RUNTIME = os.getenv("CLAUDE_RUNTIME", "cli").lower()
 # Claude CLI in stream-json mode emits one JSON event per line. A single
 # event can embed large tool inputs/results (file reads, MCP responses,
 # task outputs), easily exceeding asyncio's default 64 KB StreamReader
@@ -146,10 +152,14 @@ def _save_sessions(mapping: dict[str, str]) -> None:
 
 def _session_file_exists(project_dir: str | None, session_id: str) -> bool:
     """True if Claude's on-disk transcript for this session exists, so we can
-    safely ``--resume`` it (vs re-creating it with ``--session-id``)."""
-    if not project_dir:
-        return False
-    slug = project_dir.replace("/", "-")
+    safely ``--resume`` it (vs re-creating it with ``--session-id``).
+
+    When *project_dir* is None (an unmapped channel using the default cwd), the
+    CLI/SDK run in the daemon's own working dir and write the transcript under
+    that dir's slug — so resolve against ``os.getcwd()`` rather than bailing to
+    False. Returning False here was re-issuing ``--session-id`` for a live
+    session on every turn, which the engine rejects as 'already in use'."""
+    slug = (project_dir or os.getcwd()).replace("/", "-")
     return (CLAUDE_HOME / "projects" / slug / f"{session_id}.jsonl").exists()
 
 
@@ -187,24 +197,38 @@ def _append_journal(cwd_key: str, request: str, result: str) -> None:
         logger.debug("journal append failed: %s", exc)
 
 
-def _memory_addendum(project_dir: str | None) -> str:
+def _memory_addendum(project_dir: str | None, add_dirs: list[str] | None = None) -> str:
     """System-prompt addendum pointing Claude at this project's shared, file-based
     memory. Headless ``claude -p`` does NOT auto-recall memory and the container
     has no global memory instructions, so we must tell it explicitly — and the
-    memory dir is bind-mounted to share one store with the owner's terminal Claude."""
+    memory dir is bind-mounted to share one store with the owner's terminal Claude.
+
+    A joint channel (``add_dirs``: extra projects granted via --add-dir, e.g. a
+    pair of related repos) lists EVERY project's memory dir so the session checks
+    and maintains all of them."""
     if not project_dir:
         return ""
-    mem = f"/home/appuser/.claude/projects/{project_dir.replace('/', '-')}/memory"
+    mems = [
+        f"/home/appuser/.claude/projects/{d.replace('/', '-')}/memory"
+        for d in [project_dir, *(add_dirs or [])]
+    ]
+    mem = mems[0]
+    listing = "; ".join(f"`{m}/`" for m in mems)
+    multi = (
+        f" This channel spans {len(mems)} projects — check EACH memory store: {listing}."
+        if len(mems) > 1 else ""
+    )
     return (
         f" SHARED MEMORY — this project has a persistent, file-based memory at "
         f"`{mem}/`, SHARED with the owner's terminal Claude (you both read AND write "
-        f"the same store). BEFORE assuming you don't know this project, read "
-        f"`{mem}/MEMORY.md` if it exists (a one-line index of saved facts) and open "
+        f"the same store).{multi} BEFORE assuming you don't know this project, read "
+        f"each store's `MEMORY.md` if it exists (a one-line index of saved facts) and open "
         f"any listed file relevant to the request. When you learn a durable, "
         f"reusable fact (how something works, a decision, a gotcha — not a one-off), "
-        f"SAVE it: write `{mem}/<short-slug>.md` with YAML frontmatter (name, "
+        f"SAVE it: write `<memory-dir>/<short-slug>.md` with YAML frontmatter (name, "
         f"description, metadata.type: project|feedback|reference) then the fact, and "
-        f"add a one-line pointer in `{mem}/MEMORY.md`. Update/dedupe rather than "
+        f"add a one-line pointer in that store's `MEMORY.md` (file it under the project "
+        f"the fact belongs to). Update/dedupe rather than "
         f"duplicate. This is how continuity persists across sessions and between "
         f"Slack and the terminal — check it early, keep it current."
     )
@@ -228,6 +252,41 @@ def _anchor_addendum(channel: str, thread_ts: str) -> str:
     )
 
 
+def _sdk_event(msg: Any) -> dict[str, Any] | None:
+    """Adapt an Agent-SDK message object to the same stream-json-style dict that
+    ``slack_progress`` already consumes — so the whole live-progress layer is
+    reused unchanged whether the engine is the CLI or the SDK."""
+    from claude_agent_sdk import (  # lazy: only when the SDK engine is used
+        AssistantMessage, ResultMessage, TextBlock, ThinkingBlock,
+        ToolResultBlock, ToolUseBlock, UserMessage,
+    )
+    if isinstance(msg, AssistantMessage):
+        content: list[dict[str, Any]] = []
+        for b in msg.content:
+            if isinstance(b, TextBlock):
+                content.append({"type": "text", "text": b.text})
+            elif isinstance(b, ThinkingBlock):
+                content.append({"type": "thinking", "thinking": b.thinking})
+            elif isinstance(b, ToolUseBlock):
+                content.append({"type": "tool_use", "name": b.name, "id": b.id, "input": b.input})
+        return {"type": "assistant", "message": {"content": content}} if content else None
+    if isinstance(msg, UserMessage):
+        blocks: list[dict[str, Any]] = []
+        for b in (msg.content if isinstance(msg.content, list) else []):
+            if isinstance(b, ToolResultBlock):
+                blocks.append({
+                    "type": "tool_result", "tool_use_id": b.tool_use_id,
+                    "content": b.content, "is_error": bool(getattr(b, "is_error", False)),
+                })
+        return {"type": "user", "message": {"content": blocks}} if blocks else None
+    if isinstance(msg, ResultMessage):
+        return {
+            "type": "result", "result": msg.result, "usage": msg.usage,
+            "num_turns": msg.num_turns, "subtype": msg.subtype,
+        }
+    return None  # SystemMessage / RateLimitEvent / StreamEvent → nothing to render
+
+
 class ClaudeHandler:
     """
     Manages Claude Code CLI invocations for Slack messages.
@@ -241,6 +300,13 @@ class ClaudeHandler:
         self._bot_user_id: str = ""
         self._team_id: str = ""
         self._project_map: dict[str, Any] = _load_project_map()
+        # mode:brain support — a single standing brain instead of per-channel claude -p.
+        # Lazily constructed so `session`-only deployments never touch it.
+        self._default_mode: str = os.getenv("DEFAULT_MODE", "session").lower()
+        # When DEFAULT_MODE=brain, ANY channel the bot is in routes to the brain with no
+        # projects.json entry — so a newly-invited channel "just works" (no re-config).
+        self._brain_default_path: str = os.getenv("BRAIN_DEFAULT_PATH", "")
+        self._brain: Any = None
         # Resolved at startup: channel ID → {"path": str|None, "plugin_dir": str|None,
         #                                    "worktrees": dict[str, str]}
         self._channel_id_to_project: dict[str, dict] = {}
@@ -272,17 +338,22 @@ class ClaudeHandler:
     # Both Slack entry points (new mention, thread reply) run one continuous
     # per-project conversation, so these are thin wrappers over handle_turn.
     async def handle_message(
-        self, channel: str, message_ts: str, text: str, reporter: Any = None
+        self, channel: str, message_ts: str, text: str, reporter: Any = None,
+        files: list | None = None, context: str | None = None,
     ) -> str:
-        return await self.handle_turn(channel, message_ts, text, reporter)
+        return await self.handle_turn(channel, message_ts, text, reporter,
+                                      files=files, context=context)
 
     async def handle_thread_reply(
-        self, channel: str, thread_ts: str, text: str, reporter: Any = None
+        self, channel: str, thread_ts: str, text: str, reporter: Any = None,
+        files: list | None = None, context: str | None = None,
     ) -> str:
-        return await self.handle_turn(channel, thread_ts, text, reporter)
+        return await self.handle_turn(channel, thread_ts, text, reporter,
+                                      files=files, context=context)
 
     async def handle_turn(
-        self, channel: str, thread_ts: str, text: str, reporter: Any = None
+        self, channel: str, thread_ts: str, text: str, reporter: Any = None,
+        files: list | None = None, context: str | None = None,
     ) -> str:
         """Run one turn, resuming the project's continuous Claude session.
 
@@ -300,7 +371,16 @@ class ClaudeHandler:
 
         label, text = _parse_worktree_tag(text)
         project_dir, plugin_dir = self._get_project_config(channel, label)
+        cfg = self.channel_cfg(channel)
+        # Extra project dirs this channel may touch (--add-dir), e.g. a pair of repos.
+        add_dirs: list[str] = [d for d in (cfg.get("add_dirs") or []) if d]
+        # A named sub-session ("session" key) keeps its own conversation within a
+        # shared project dir — e.g. several desks: several channels, one repo,
+        # separate sessions. Without it, two channels on one dir would collide.
+        session_label = cfg.get("session")
         cwd_key = project_dir or f"chan:{channel}"
+        if session_label:
+            cwd_key = f"{cwd_key}#{session_label}"
 
         if force_new and not text:
             self._session.pop(cwd_key, None)
@@ -313,31 +393,101 @@ class ClaudeHandler:
         system_prompt = (
             self._FLOW_B_SYSTEM_PROMPT
             + _anchor_addendum(channel, thread_ts)
-            + _memory_addendum(project_dir)
+            + _memory_addendum(project_dir, add_dirs)
         )
+        if cfg.get("system_note"):
+            system_prompt += " " + str(cfg["system_note"])
+
+        # Image/file attachments → download to a container-local dir and tell claude -p
+        # to Read them (it has the Read tool + full access in the project cwd).
+        attach_note = ""
+        if files:
+            dest = Path("/tmp/slack-attachments") / thread_ts.replace(".", "_")
+            downloaded = slack_files.download(files, dest, os.getenv("SLACK_BOT_TOKEN", ""))
+            attach_note = slack_files.prompt_note(downloaded)
 
         session_id, resume = self._session_for(cwd_key, project_dir, force_new)
         prompt = text
-        if resume:
-            logger.info("Resuming session %s for %s (thread %s)", session_id, cwd_key, thread_ts)
-            cmd = self._build_cmd(resume=session_id, plugin_dir=plugin_dir,
-                                  system_prompt=system_prompt)
-        else:
-            logger.info("New session %s for %s%s (thread %s)", session_id, cwd_key,
-                        " (/new)" if force_new else "", thread_ts)
+        if not resume:
             tail = _journal_tail(cwd_key)
             if tail:
                 prompt = (
                     "## Earlier work in this project (prior Slack sessions — context only)\n"
                     f"{tail}\n\n---\n\n## Current request\n{text}"
                 )
-            cmd = self._build_cmd(session_id=session_id, plugin_dir=plugin_dir,
-                                  system_prompt=system_prompt)
+        if attach_note:
+            prompt = prompt + attach_note
+        # Surrounding Slack conversation (thread/channel history the bot was not
+        # invoked on) — fetched by the daemon so the turn sees what the humans see.
+        if context:
+            prompt = (
+                "## Recent Slack conversation (context — other participants' messages "
+                "you were not invoked on; the current request follows)\n"
+                f"{context}\n\n---\n\n{prompt}"
+            )
+        logger.info("%s session %s for %s%s (thread %s) via %s engine",
+                    "Resuming" if resume else "New", session_id, cwd_key,
+                    " (/new)" if force_new else "", thread_ts, CLAUDE_RUNTIME)
 
+        # Same session_id either way: --session-id (new) or --resume (continue).
         async with self._lock_for(cwd_key):
-            result = await self._run_claude(cmd, prompt, cwd=project_dir, reporter=reporter)
+            if CLAUDE_RUNTIME == "sdk":
+                result = await self._run_sdk(
+                    prompt, project_dir, system_prompt, reporter,
+                    session_id=(None if resume else session_id),
+                    resume=(session_id if resume else None),
+                    add_dirs=add_dirs,
+                )
+            else:
+                cmd = self._build_cmd(
+                    session_id=(None if resume else session_id),
+                    resume=(session_id if resume else None),
+                    plugin_dir=plugin_dir, system_prompt=system_prompt,
+                    add_dirs=add_dirs,
+                )
+                result = await self._run_claude(cmd, prompt, cwd=project_dir, reporter=reporter)
         _append_journal(cwd_key, text, result)
         return result
+
+    def mode_for(self, channel_id: str) -> str:
+        """Resolve a channel's execution mode: 'brain' (single standing session) or
+        'session' (isolated claude -p). Reads projects.json entry, else DEFAULT_MODE."""
+        cfg = self._channel_id_to_project.get(channel_id) or self._project_map.get(channel_id)
+        if isinstance(cfg, dict):
+            return cfg.get("mode", self._default_mode).lower()
+        return self._default_mode
+
+    def channel_cfg(self, channel_id: str) -> dict:
+        """The channel's full projects.json config dict ({} when unmapped)."""
+        cfg = self._channel_id_to_project.get(channel_id) or self._project_map.get(channel_id)
+        return cfg if isinstance(cfg, dict) else {}
+
+    def brain(self) -> Any:
+        """Lazily construct the default BrainExecutor (only when a brain-mode channel
+        is hit). Kept for the classic single-brain deployment (DEFAULT_MODE=brain)."""
+        if self._brain is None:
+            from brain_executor import BrainExecutor
+            self._brain = BrainExecutor(self._slack_client, team_id=self._team_id)
+        return self._brain
+
+    def brain_for(self, channel_id: str) -> Any:
+        """The BrainExecutor for *channel_id*: a per-channel brain when the mapping
+        sets ``brain_dir`` (e.g. a support desk), else the default brain. Instances
+        are cached per brain_dir so all channels of one brain share a queue."""
+        cfg = self.channel_cfg(channel_id)
+        brain_dir = cfg.get("brain_dir")
+        if not brain_dir:
+            return self.brain()
+        if not hasattr(self, "_brains"):
+            self._brains: dict[str, Any] = {}
+        if brain_dir not in self._brains:
+            from brain_executor import BrainExecutor
+            self._brains[brain_dir] = BrainExecutor(
+                self._slack_client, team_id=self._team_id,
+                brain_dir=brain_dir, name=cfg.get("brain_name"),
+                reply_timeout=cfg.get("brain_reply_timeout"),
+            )
+        return self._brains[brain_dir]
 
     def _lock_for(self, cwd_key: str) -> asyncio.Lock:
         lock = self._cwd_locks.get(cwd_key)
@@ -378,6 +528,10 @@ class ClaudeHandler:
         """
         config = self._channel_id_to_project.get(channel_id)
         if not config:
+            # Unmapped channel: in brain-default mode, route to the brain's project dir so
+            # a newly-invited channel works with zero config. Otherwise default cwd.
+            if self._default_mode == "brain" and self._brain_default_path:
+                return self._brain_default_path, None
             logger.info("No project mapping for channel %s — using default cwd.", channel_id)
             return None, None
 
@@ -416,15 +570,17 @@ class ClaudeHandler:
                 name_to_id[ch["id"]] = ch["id"]  # allow raw IDs in config
 
             for channel_key, value in self._project_map.items():
-                # Normalise the legacy string format and the dict format.
+                # Normalise the legacy string format and the dict format. Dict entries
+                # keep ALL their keys (mode, add_dirs, session, brain_dir, brain_name,
+                # brain_reply_timeout, system_note, …) — earlier this rebuilt the dict
+                # from a whitelist, silently dropping "mode": "brain" for raw-ID keys.
                 if isinstance(value, str):
                     config = {"path": value, "plugin_dir": None, "worktrees": {}}
                 else:
-                    config = {
-                        "path": value.get("path"),
-                        "plugin_dir": value.get("plugin_dir"),
-                        "worktrees": value.get("worktrees") or {},
-                    }
+                    config = dict(value)
+                    config.setdefault("path", None)
+                    config.setdefault("plugin_dir", None)
+                    config.setdefault("worktrees", {})
 
                 # DM channel IDs (D...) and raw channel IDs (C...) are not
                 # returned by conversations_list — register them directly.
@@ -485,6 +641,7 @@ class ClaudeHandler:
         resume: str | None = None,
         plugin_dir: str | None = None,
         system_prompt: str | None = None,
+        add_dirs: list[str] | None = None,
     ) -> list[str]:
         # stream-json + --verbose makes the CLI emit one event per line on
         # stdout (system/init, assistant text, thinking, tool_use,
@@ -499,11 +656,100 @@ class ClaudeHandler:
         ]
         if plugin_dir:
             cmd.extend(["--plugin-dir", plugin_dir])
+        for d in add_dirs or []:
+            # Joint channels: extra project dirs the session may access.
+            cmd.extend(["--add-dir", d])
         if session_id:
             cmd.extend(["--session-id", session_id])
         if resume:
             cmd.extend(["--resume", resume])
         return cmd
+
+    async def _run_sdk(
+        self, prompt: str, cwd: str | None, system_prompt: str, reporter: Any = None,
+        session_id: str | None = None, resume: str | None = None,
+        add_dirs: list[str] | None = None,
+    ) -> str:
+        """Run one turn via the Claude Agent SDK (in-process, typed messages).
+
+        Mirrors ``_run_claude``'s contract: streams messages to *reporter* (via the
+        stream-json-shaped adapter) and returns the final reply text. Same idle /
+        max-runtime watchdog; a hard interrupt (task cancellation) tears down the
+        SDK query. Slack/GitHub tokens are stripped from the child's env, and
+        ANTHROPIC_API_KEY too so it stays on the subscription creds."""
+        from claude_agent_sdk import query, ClaudeAgentOptions, ResultMessage
+
+        env = os.environ.copy()
+        for _k in ("CLAUDECODE", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "ANTHROPIC_API_KEY"):
+            env.pop(_k, None)
+        options = ClaudeAgentOptions(
+            cwd=cwd or None,
+            permission_mode="bypassPermissions",
+            system_prompt={"type": "preset", "preset": "claude_code", "append": system_prompt},
+            env=env,
+        )
+        if add_dirs:
+            options.add_dirs = add_dirs
+        if resume:
+            options.resume = resume
+        elif session_id:
+            options.session_id = session_id
+
+        final_result: str | None = None
+        start = time.monotonic()
+        last_activity = start
+
+        async def consume() -> None:
+            nonlocal final_result, last_activity
+            async for msg in query(prompt=prompt, options=options):
+                last_activity = time.monotonic()
+                if isinstance(msg, ResultMessage):
+                    final_result = msg.result
+                if reporter is not None:
+                    event = _sdk_event(msg)
+                    if event is not None:
+                        try:
+                            await reporter.on_event(event)
+                        except Exception as exc:
+                            logger.debug("reporter.on_event failed (ignored): %s", exc)
+
+        async def watchdog() -> str:
+            while True:
+                await asyncio.sleep(WATCHDOG_INTERVAL)
+                now = time.monotonic()
+                if now - last_activity > IDLE_TIMEOUT:
+                    return "idle"
+                if now - start > MAX_RUNTIME:
+                    return "max"
+
+        work = asyncio.ensure_future(consume())
+        wd = asyncio.ensure_future(watchdog())
+        try:
+            done, _ = await asyncio.wait({work, wd}, return_when=asyncio.FIRST_COMPLETED)
+            if work not in done:
+                reason = wd.result()
+                logger.error("SDK run stalled (%s) after %ds elapsed / %ds idle",
+                             reason, int(time.monotonic() - start),
+                             int(time.monotonic() - last_activity))
+                if final_result:
+                    return final_result
+                mins = IDLE_TIMEOUT // 60 if reason == "idle" else MAX_RUNTIME // 60
+                why = (f"went quiet for {mins} min (looked stuck)" if reason == "idle"
+                       else f"hit the {mins // 60} h max-runtime cap")
+                return f"_(I stopped, the run {why}. Reply in this thread to continue where I left off.)_"
+            await work  # surface exceptions
+            if final_result is None:
+                logger.warning("SDK run ended with no result message.")
+                return "Sorry, I couldn't parse the response."
+            return final_result
+        finally:
+            wd.cancel()
+            if not work.done():
+                work.cancel()
+            try:
+                await work
+            except Exception:
+                pass
 
     async def _run_claude(
         self, cmd: list[str], prompt: str, cwd: str | None = None, reporter: Any = None
@@ -617,7 +863,7 @@ class ClaudeHandler:
                 mins = IDLE_TIMEOUT // 60 if reason == "idle" else MAX_RUNTIME // 60
                 why = (f"went quiet for {mins} min (looked stuck)" if reason == "idle"
                        else f"hit the {mins // 60} h max-runtime cap")
-                return f"_(I stopped — the run {why}. Reply in this thread to continue where I left off.)_"
+                return f"_(I stopped, the run {why}. Reply in this thread to continue where I left off.)_"
 
             await work  # surface any consumer/process exception
 

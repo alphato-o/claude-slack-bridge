@@ -2,8 +2,8 @@
 .mcp.json
 .env
 projects.json
-projects.json.bak*
 docker-compose.override.yml
+projects.json.bak*
 # host-specific notes, tokens, backups — see private/README.md
 private/
 
@@ -14,3 +14,7 @@ private/
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# --- relay ---
+.venv/
+relay/config.json

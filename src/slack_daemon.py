@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from typing import Any
 
@@ -26,11 +27,36 @@ from slack_bolt.async_app import AsyncApp
 from claude_handler import ClaudeHandler
 from security import AccessControl, SecurityConfig
 from slack_progress import make_reporter
+from socket_watchdog import run_socket_watchdog
 
 logger = logging.getLogger(__name__)
 
 SOCKET_PATH = "/tmp/slack-bridge.sock"
 
+# Sibling-bot hotline: normally all bot-authored messages are dropped (self-echo guard),
+# but an allowlisted sibling bot may consult the live brain via a bot-authored @-mention
+# in an allowlisted channel. Both lists come from env (comma-separated) and default to
+# empty. Our own bot is never listed here, so self-echo stays blocked.
+HOTLINE_BOT_CHANNELS = {c for c in os.environ.get("HOTLINE_BOT_CHANNELS", "").split(",") if c}
+HOTLINE_BOT_IDS = {b for b in os.environ.get("HOTLINE_BOT_IDS", "").split(",") if b}
+
+
+
+def _label_by_speaker(queued: list[tuple[str, str]]) -> str:
+    """Render queued messages so each one names its author.
+
+    A drained batch can hold messages from SEVERAL people. Collapsing them into
+    one blob loses who said what, which makes the brain thank the wrong person
+    and address the wrong person as "you". When more than one author is present
+    every message gets an explicit ``<@U…>`` prefix; a single-author batch is
+    left clean so the common case reads naturally.
+    """
+    if not queued:
+        return ""
+    authors = {u for u, _ in queued if u}
+    if len(authors) <= 1:
+        return "\n\n".join(t for _, t in queued)
+    return "\n\n".join(f"<@{u}> said:\n{t}" if u else t for u, t in queued)
 
 class SlackDaemon:
     """
@@ -51,20 +77,47 @@ class SlackDaemon:
         self._claude = ClaudeHandler(slack_client=self._app.client)
         self._active_threads: set[str] = set()
         self._run_tasks: dict[str, asyncio.Task] = {}  # thread_ts → in-flight run task
-        self._queued: dict[str, list[str]] = {}        # thread_ts → messages to apply next turn
+        # thread_ts → [(user_id, text)]. BUGFIX 2026-08-07: this used to be a
+        # bare list[str]. Two people writing into one thread while a run was in
+        # flight got their messages concatenated and stamped with the IN-FLIGHT
+        # message's author, so the brain credited both to the wrong person and
+        # answered one of them with "you" meaning someone else. Keep the author.
+        self._queued: dict[str, list[tuple[str, str]]] = {}
         self._seen_ts: dict[str, float] = {}           # event ts → seen-at (dedupe双-fire)
         self._bot_threads: set[str] = set()            # threads the bot belongs to (engage)
         self._non_bot_threads: set[str] = set()        # human-only threads (ignore) — cached
+        self._name_cache: dict[str, str] = {}          # user id → display name (context lines)
         self._bot_user_id: str = ""
 
         self._access_control = AccessControl(SecurityConfig.from_env())
         self._app.event("message")(self._handle_slack_message)
         self._app.event("app_mention")(self._handle_app_mention)
+        self._app.event("member_joined_channel")(self._handle_member_joined)
 
     async def _handle_slack_message(self, event: dict[str, Any]) -> None:
-        # Filter: Ignore bot messages (prevents self-echo loops).
-        if event.get("bot_id"):
-            return
+        # Filter bot messages to prevent self-echo loops. EXCEPTION: an allowlisted sibling
+        # bot may consult the live brain via a
+        # bot-authored @-mention of us in the hotline channel. Our own bot is never in
+        # HOTLINE_BOT_IDS, so self-echo is still dropped.
+        bot_id = event.get("bot_id")
+        if bot_id:
+            hotline = (
+                event.get("channel") in HOTLINE_BOT_CHANNELS
+                and bot_id in HOTLINE_BOT_IDS
+                and f"<@{self._bot_user_id}>" in (event.get("text") or "")
+            )
+            if not hotline:
+                # NEVER drop a mention of us silently: a sibling bot
+                # @-ing this bot outside the allowlist was invisible in the logs,
+                # which cost missed messages in production.
+                if (f"<@{self._bot_user_id}>" in (event.get("text") or "")
+                        and event.get("user") != self._bot_user_id):
+                    logger.info(
+                        "Dropping bot-authored mention from bot_id=%s in %s — add it to "
+                        "HOTLINE_BOT_IDS + the channel to HOTLINE_BOT_CHANNELS to accept.",
+                        bot_id, event.get("channel"))
+                return
+            logger.info("hotline: accepting bot mention from %s in %s", bot_id, event.get("channel"))
 
         # Dedupe: a mention can arrive as BOTH a `message` and an `app_mention`
         # event with the same ts; process each user message exactly once.
@@ -96,6 +149,15 @@ class SlackDaemon:
                 logger.warning("Failed to send rejection message to %s: %s", channel, exc)
             return
 
+        # DM gate: the bot answers DMs ONLY from the owner. Teammate DMs are ignored —
+        # Its work happens in the open, in channels, not in private DMs.
+        # DM_OWNER_ID is the owner's Slack user id; empty
+        # env disables the gate (session deployments keep DMs open).
+        dm_owner = os.getenv("DM_OWNER_ID", "")
+        if channel.startswith("D") and dm_owner and user_id != dm_owner:
+            logger.info("Ignoring DM from non-owner %s in %s.", user_id, channel)
+            return
+
         thread_ts: str | None = event.get("thread_ts")
         text: str = event.get("text", "")
         mention_tag = f"<@{self._bot_user_id}>"
@@ -124,31 +186,54 @@ class SlackDaemon:
         # (the bug: previously ANY thread reply spawned a run, so the bot chimed
         # into colleagues' conversations it was never tagged in).
         if thread_ts:
-            if not (mentioned or thread_ts in self._bot_threads):
-                if thread_ts in self._non_bot_threads:
-                    return  # already classified as a human-only thread
-                if not await self._is_bot_thread(channel, thread_ts):
-                    self._non_bot_threads.add(thread_ts)
-                    logger.info("Ignoring reply in non-bot thread %s.", thread_ts)
+            if not mentioned:
+                # A reply that explicitly @-mentions SOMEONE ELSE (a colleague, another
+                # bot) is addressed to them, not us — never auto-continue on
+                # it, even in a 1:1 bot thread. ("@OtherBot are you there"
+                # in our own thread must not summon us.)
+                if not channel.startswith("D") and re.search(r"<@[A-Z0-9]+>", text):
+                    logger.info(
+                        "Reply in %s @-mentions someone else — staying out.", thread_ts)
                     return
-            # Engaged — remember this is a bot thread so later replies continue it
-            # without a re-mention (collaborative: anyone may pick it up).
+                is_bot_thread = thread_ts in self._bot_threads
+                if not is_bot_thread:
+                    if thread_ts in self._non_bot_threads:
+                        return  # already classified as a human-only thread
+                    if not await self._is_bot_thread(channel, thread_ts):
+                        self._non_bot_threads.add(thread_ts)
+                        logger.info("Ignoring reply in non-bot thread %s.", thread_ts)
+                        return
+                # It IS a bot thread, but only auto-continue WITHOUT a mention while it
+                # stays strictly 1:1 (this bot + one human). A 2nd party of ANY kind
+                # (another human, or another bot) → require an explicit
+                # @-mention so the bot does not chime into a group conversation.
+                if await self._thread_party_count(channel, thread_ts) > 1:
+                    logger.info(
+                        "Multi-party thread %s without mention — awaiting explicit @.",
+                        thread_ts)
+                    return
+            # Engaged (an @-mention, or a 1:1 bot thread). Remember it is a bot thread so
+            # 1:1 follow-ups continue without a re-mention.
             self._bot_threads.add(thread_ts)
             self._non_bot_threads.discard(thread_ts)
             if mentioned:
                 text = text.replace(mention_tag, "").strip()
             if thread_ts in self._active_threads:
                 # A run is in flight — interrupt (hard) or queue (soft).
-                await self._handle_busy(channel, thread_ts, text)
+                await self._handle_busy(channel, thread_ts, text, user_id)
                 return
             self._active_threads.add(thread_ts)  # claim synchronously (close the race)
             asyncio.create_task(self._run_turn(
-                channel, thread_ts, text, user_id, is_new=False, user_team=user_team))
+                channel, thread_ts, text, user_id, is_new=False, user_team=user_team,
+                files=event.get("files"), msg_ts=event.get("ts", "")))
             return
 
-        # Case 3: Top-level message — only respond if the bot is mentioned.
+        # Case 3: Top-level message — respond if @mentioned, OR if this is a brain-mode
+        # channel/DM (a dedicated bot surface where every message is for the bot).
         if not mentioned:
-            return
+            _m = self._claude.mode_for(channel)
+            if not (_m == "brain" and (channel.startswith("D") or self._brain_answers_all(channel))):
+                return
 
         # Strip the mention from the text so Claude sees clean input.
         text = text.replace(mention_tag, "").strip()
@@ -156,11 +241,39 @@ class SlackDaemon:
         message_ts: str = event.get("ts", "")
         self._bot_threads.add(message_ts)  # this @-mention opens a bot thread
         if message_ts in self._active_threads:
-            await self._handle_busy(channel, message_ts, text)
+            await self._handle_busy(channel, message_ts, text, user_id)
             return
         self._active_threads.add(message_ts)
         asyncio.create_task(self._run_turn(
-            channel, message_ts, text, user_id, is_new=True, user_team=user_team))
+            channel, message_ts, text, user_id, is_new=True, user_team=user_team,
+            files=event.get("files"), msg_ts=message_ts))
+
+    async def _handle_member_joined(self, event: dict[str, Any]) -> None:
+        """When the bot itself is added to a channel, it auto-works (brain-default mode
+        needs no per-channel config) — we just log it and drop a one-time hello so the
+        team knows it is live there. No projects.json edit, no restart, no re-discovery."""
+        if event.get("user") != self._bot_user_id:
+            return  # someone else joined — ignore
+        channel = event.get("channel", "")
+        logger.info("Bot was added to channel %s — auto-active (brain-default).", channel)
+        try:
+            await self._app.client.chat_postMessage(
+                channel=channel,
+                text=("👋 Hi. @mention me in this channel and I'll pick it up: "
+                      "I reply in a thread under your mention. (Casual chatter I stay out of.)"),
+            )
+        except Exception as exc:
+            logger.debug("join-hello to %s failed: %s", channel, exc)
+
+    def _brain_answers_all(self, channel: str) -> bool:
+        """Brain-mode channel that answers EVERY message (not just @mentions)?
+        Default FALSE — brain channels are @mention-only, so unrelated chatter in a
+        shared channel isn't routed to the brain. Opt in per-channel with
+        projects.json ``"answer_all": true`` (e.g. a truly bot-only channel)."""
+        cfg = self._claude._channel_id_to_project.get(channel) or self._claude._project_map.get(channel)
+        if isinstance(cfg, dict):
+            return cfg.get("answer_all", False)
+        return False
 
     async def _handle_app_mention(self, event: dict[str, Any]) -> None:
         """Handle app_mention events (bot @mentioned in any channel)."""
@@ -203,6 +316,93 @@ class SlackDaemon:
                 return True  # someone tagged the bot in this thread
         return False
 
+    async def _thread_party_count(self, channel: str, thread_ts: str) -> int:
+        """Count the DISTINCT parties in a thread besides this bot: human participants
+        AND other bots/apps that have posted (e.g. two bots sharing a channel).
+        Used to gate no-mention auto-continue: engage without an @-mention only while
+        the thread is strictly 1:1 (this bot + exactly one other party, a human). More
+        than one party (a 2nd human OR any other bot) → require an explicit @-mention,
+        per the >2-parties rule: in a group conversation, address your bots explicitly.
+        On API failure we return a large number so the caller stays quiet (require an
+        explicit mention) rather than barging in."""
+        try:
+            resp = await self._app.client.conversations_replies(
+                channel=channel, ts=thread_ts, limit=200)
+            messages = resp.get("messages", []) or []
+        except Exception as exc:
+            logger.warning(
+                "party-count fetch failed for %s (%s) — treating as multi-party.",
+                thread_ts, exc)
+            return 99
+        humans: set[str] = set()
+        other_bots: set[str] = set()
+        for m in messages:
+            uid = m.get("user")
+            if uid == self._bot_user_id:
+                continue  # this bot itself
+            bot_id = m.get("bot_id")
+            if bot_id:
+                other_bots.add(bot_id)  # a DIFFERENT bot is in this thread
+            elif uid:
+                humans.add(uid)
+        return len(humans) + len(other_bots)
+
+    async def _display_name(self, user_id: str) -> str:
+        """Resolve a user id to a display name, cached (best-effort; id on failure)."""
+        if user_id in self._name_cache:
+            return self._name_cache[user_id]
+        name = user_id
+        try:
+            info = await self._app.client.users_info(user=user_id)
+            u = info.get("user", {})
+            name = u.get("real_name") or u.get("name") or user_id
+        except Exception:
+            pass
+        self._name_cache[user_id] = name
+        return name
+
+    async def _slack_context(
+        self, channel: str, thread_ts: str, exclude_ts: str, is_new: bool,
+    ) -> str | None:
+        """The surrounding Slack conversation for one session-mode turn: the thread's
+        prior messages (a reply), or the channel's recent messages (a fresh top-level
+        mention). This is what fixes 'look at the messages above' — humans converse
+        between invocations and expect the bot to have seen it, but a claude turn only
+        receives the invoking message. Skipped for brain mode (the desk observes its
+        channel through its own tooling). Best-effort: None on failure or nothing new."""
+        try:
+            if is_new:
+                resp = await self._app.client.conversations_history(channel=channel, limit=12)
+                msgs = list(reversed(resp.get("messages", []) or []))
+            else:
+                resp = await self._app.client.conversations_replies(
+                    channel=channel, ts=thread_ts, limit=40)
+                msgs = resp.get("messages", []) or []
+        except Exception as exc:
+            logger.debug("context fetch failed for %s: %s", thread_ts, exc)
+            return None
+        lines: list[str] = []
+        for m in msgs:
+            ts = m.get("ts", "")
+            if ts == exclude_ts or m.get("subtype") == "channel_join":
+                continue
+            text = " ".join((m.get("text") or "").split())
+            if not text:
+                continue
+            uid = m.get("user", "")
+            if uid == self._bot_user_id:
+                who = "you (the bot)"
+            elif m.get("bot_id") and not uid:
+                who = f"[bot {m.get('bot_id')}]"
+            else:
+                who = await self._display_name(uid) if uid else "?"
+            if len(text) > 400:
+                text = text[:399] + "…"
+            lines.append(f"- {who}: {text}")
+        if not lines:
+            return None
+        return "\n".join(lines[-30:])[-4000:]
+
     def _make_reporter(
         self, channel: str, thread_ts: str, user_id: str, user_team: str = ""
     ) -> Any:
@@ -220,6 +420,7 @@ class SlackDaemon:
     async def _run_turn(
         self, channel: str, thread_ts: str, text: str,
         user_id: str = "", is_new: bool = False, user_team: str = "",
+        files: list | None = None, msg_ts: str = "",
     ) -> None:
         """Run one Claude turn for *thread_ts*, tracked so it can be interrupted.
 
@@ -227,12 +428,63 @@ class SlackDaemon:
         interrupts, or the instruction that followed a hard stop) are drained as
         the next turn — so nothing a user sends mid-task is ever lost.
         """
+        # mode:brain — route to the single standing brain instead of an isolated claude -p.
+        # No streaming reporter (nothing to tee); the brain acks + posts its own reply.
+        if self._claude.mode_for(channel) == "brain":
+            self._active_threads.add(thread_ts)
+            self._run_tasks[thread_ts] = asyncio.current_task()  # type: ignore[assignment]
+            try:
+                user_name = ""
+                try:
+                    info = await self._app.client.users_info(user=user_id)
+                    u = info.get("user", {})
+                    user_name = u.get("real_name") or u.get("name", "")
+                except Exception:
+                    pass
+                reply = await self._claude.brain_for(channel).handle_turn(
+                    channel, thread_ts, text,
+                    user=user_id, user_name=user_name,
+                    is_dm=channel.startswith("D"), mentioned=True,
+                    message_ts=msg_ts or thread_ts,   # real per-message ts → unique event id
+                    files=files,
+                )
+                if reply:
+                    await self._app.client.chat_postMessage(
+                        channel=channel, thread_ts=thread_ts, text=reply,
+                        unfurl_links=False, unfurl_media=False)
+            except Exception as exc:
+                logger.error("brain-mode turn on %s failed: %s", thread_ts, exc)
+            finally:
+                self._active_threads.discard(thread_ts)
+                if self._run_tasks.get(thread_ts) is asyncio.current_task():
+                    self._run_tasks.pop(thread_ts, None)
+                # BUGFIX 2026-07-13: brain-mode returned here WITHOUT draining
+                # self._queued — soft-interrupt messages ("fold into the next
+                # turn") were promised to the user but silently lost forever
+                # (a real correction was dropped this way). Mirror
+                # the non-brain drain; synthetic msg_ts keeps the brain-side
+                # event id unique (a combined drain has no single message ts,
+                # and reusing thread_ts would collide with the done-ledger).
+                queued = self._queued.pop(thread_ts, None)
+                if queued:
+                    combined = _label_by_speaker(queued)
+                    user_id = queued[0][0]  # attribute to the first queued speaker, not the finished run
+                    logger.info("Draining %d queued msg(s) on %s as the next brain turn.",
+                                len(queued), thread_ts)
+                    self._active_threads.add(thread_ts)  # claim before the await gap
+                    asyncio.create_task(self._run_turn(
+                        channel, thread_ts, combined, user_id, is_new=False,
+                        user_team=user_team, msg_ts=f"{time.time():.6f}"))
+            return
+
         self._active_threads.add(thread_ts)
         self._run_tasks[thread_ts] = asyncio.current_task()  # type: ignore[assignment]
         reporter = self._make_reporter(channel, thread_ts, user_id, user_team)
         try:
+            context = await self._slack_context(channel, thread_ts, msg_ts, is_new)
             await reporter.start()
-            response = await self._claude.handle_turn(channel, thread_ts, text, reporter)
+            response = await self._claude.handle_turn(
+                channel, thread_ts, text, reporter, files=files, context=context)
             await reporter.finish(response)
         except asyncio.CancelledError:
             # Intentional hard interrupt — finalize the stream, don't treat as error.
@@ -253,13 +505,14 @@ class SlackDaemon:
                 self._run_tasks.pop(thread_ts, None)
             queued = self._queued.pop(thread_ts, None)
             if queued:
-                combined = "\n\n".join(queued)
+                combined = _label_by_speaker(queued)
+                user_id = queued[0][0]  # attribute to the first queued speaker, not the finished run
                 logger.info("Draining %d queued msg(s) on %s as the next turn.", len(queued), thread_ts)
                 self._active_threads.add(thread_ts)  # claim before the await gap
                 asyncio.create_task(self._run_turn(
                     channel, thread_ts, combined, user_id, is_new=False, user_team=user_team))
 
-    async def _handle_busy(self, channel: str, thread_ts: str, text: str) -> None:
+    async def _handle_busy(self, channel: str, thread_ts: str, text: str, user_id: str) -> None:
         """A message arrived while a run is in flight: hard-interrupt (kill the
         current run, then run the new instruction) or soft-interrupt (queue it for
         the next turn)."""
@@ -267,7 +520,7 @@ class SlackDaemon:
         if kind == "hard":
             logger.info("Hard interrupt on %s (remainder=%r).", thread_ts, remainder[:80])
             if remainder:
-                self._queued.setdefault(thread_ts, []).append(remainder)
+                self._queued.setdefault(thread_ts, []).append((user_id, remainder))
             note = "⏹️ _Stopping the current run…_"
             if remainder:
                 note += " I'll run your new instruction next."
@@ -277,11 +530,11 @@ class SlackDaemon:
                 task.cancel()  # its finally drains the queue → starts the new turn
             return
         # Soft: queue for the next turn (matches typing while the CLI is working).
-        self._queued.setdefault(thread_ts, []).append(text)
+        self._queued.setdefault(thread_ts, []).append((user_id, text))
         logger.info("Soft-queued on busy %s: %r", thread_ts, text[:80])
         await self._post(
             channel, thread_ts,
-            "📨 _Got it — I'll fold this into the next turn (I'm mid-task). "
+            "📨 _Got it, I'll fold this into the next turn (I'm mid-task). "
             "Send `!` (or `停`/`stop`) first to interrupt now instead._",
         )
 
@@ -393,4 +646,5 @@ class SlackDaemon:
             await asyncio.gather(
                 server.serve_forever(),
                 self._handler.start_async(),
+                run_socket_watchdog(self._handler.client.is_connected),
             )

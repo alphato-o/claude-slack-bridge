@@ -1,5 +1,7 @@
 """Unit tests for SlackDaemon._classify_interrupt (soft vs hard interrupt)."""
 
+import asyncio
+
 from slack_daemon import SlackDaemon
 
 c = SlackDaemon._classify_interrupt
@@ -37,3 +39,32 @@ class TestClassifyInterrupt:
     def test_bang_midword_not_triggered(self):
         # only a *leading* '!' is an interrupt; '!' elsewhere is normal text
         assert c("run tests!") == ("soft", "run tests!")
+
+
+def _busy_daemon():
+    d = SlackDaemon.__new__(SlackDaemon)  # skip AsyncApp construction
+    d._queued = {}
+    d._run_tasks = {}
+    d.posts = []
+
+    async def _post(channel, thread_ts, text):
+        d.posts.append(text)
+
+    d._post = _post
+    return d
+
+
+class TestHandleBusy:
+    """Regression: _handle_busy used user_id without receiving it (NameError), so
+    every message sent mid-run was dropped with no acknowledgement."""
+
+    def test_soft_queue_keeps_author(self):
+        d = _busy_daemon()
+        asyncio.run(d._handle_busy("C1", "1.0", "also do y", "UALICE"))
+        assert d._queued == {"1.0": [("UALICE", "also do y")]}
+        assert len(d.posts) == 1
+
+    def test_hard_interrupt_queues_remainder_with_author(self):
+        d = _busy_daemon()
+        asyncio.run(d._handle_busy("C1", "1.0", "stop do it differently", "UBOB"))
+        assert d._queued == {"1.0": [("UBOB", "do it differently")]}

@@ -1,0 +1,14 @@
+{
+  "dir": "~/my-project/slack",
+  "bot_token_file": "~/my-project/secrets/slack/bot_token",
+  "app_token_file": "~/my-project/secrets/slack/app_token",
+  "channels": { "C0123456789": { "name": "my-channel" } },
+  "users": {
+    "U0123456789": { "name": "Owner", "role": "owner" },
+    "U0987654321": { "name": "Guest", "role": "guest" }
+  },
+  "file_roots": ["~/my-project/share"],
+  "forbid_chars": "",
+  "alert_command": ["osascript", "-e", "display notification \"A Slack message is waiting\" with title \"Claude relay\""],
+  "alert_after_seconds": 300
+}
