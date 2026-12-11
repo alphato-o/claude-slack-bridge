@@ -12,6 +12,18 @@ Slack  <-  relay.py  <-  outbox/*.json     <-  relayctl reply <-  your session
 Use this when you want one session and a person you may not fully trust in the channel. Use the
 Docker bridge in `../src` when you want Claude started on demand, or many channels.
 
+## Which messages reach the session
+
+Only messages meant for the bot, the same rule as the bridge in `../src`:
+
+- A new message must @mention the bot.
+- A reply in a thread needs no mention while the thread is just the bot and one person. Once
+  someone else joins it, mention the bot again.
+- A message that @mentions someone else and not the bot is left alone.
+
+Everything else is ignored: no reaction, no wake-up. For a channel where every message is for the
+bot, add `"answer_all": true` to it in the config.
+
 ## How it differs from brain mode in `../src`
 
 | | Brain mode | Relay |

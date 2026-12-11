@@ -12,6 +12,8 @@ How it differs from the brain mode in ../src:
     still posts, and messages sent while the session is busy are separate events (files too).
   * Durable: a restart loses nothing, and a catch-up sweep reads channel history for anything
     sent while this machine was asleep or offline.
+  * Only messages meant for the bot are relayed: ones that @mention it, or that continue a thread
+    between it and one person. Set "answer_all" on a channel to relay everything in it.
   * Only people listed in the config are relayed. A stranger's text is never delivered: the
     session is told that someone unknown spoke, not what they said.
 """
@@ -95,12 +97,16 @@ class Relay:
         if (channel not in self.cfg.channels or not ts or not user or event.get("bot_id")
                 or user == self.bot_user or event.get("subtype") not in OK_SUBTYPES):
             return
-        if user not in self.cfg.users:
-            await self._unknown(user, channel)
-            return
         eid = "evt_" + ts.replace(".", "_")
         target = self.cfg.dir / "inbox" / f"{eid}.json"
         if eid in self._busy or target.exists():
+            return
+        if not await self._for_us(event, channel):
+            return
+        if user not in self.cfg.users:
+            await self._unknown(user, channel)
+            return
+        if eid in self._busy or target.exists():   # it may have been taken during that await
             return
         self._busy.add(eid)
         try:
@@ -116,6 +122,35 @@ class Relay:
             await self._react(channel, ts, "eyes")
         finally:
             self._busy.discard(eid)
+
+    async def _for_us(self, event: dict, channel: str) -> bool:
+        """Is this message addressed to the bot? The same rule as ../src/slack_daemon.py."""
+        if self.cfg.channels[channel].get("answer_all"):
+            return True
+        text, thread, me = event.get("text") or "", event.get("thread_ts"), self.bot_user
+        if self._mentions_me(text):
+            return True
+        # History gives a top-level message that has replies its own ts as thread_ts.
+        if thread in (None, event["ts"]) or re.search(r"<@[A-Z0-9]+", text):   # to the room, or to someone else
+            return False
+        # A thread follow-up needs no mention while the thread is just the bot and one person.
+        # An API error propagates, so the catch-up sweep tries again instead of losing the message.
+        ours, others = False, {event["user"]}
+        try:
+            async for m in self._pages(self.web.conversations_replies, channel=channel, ts=thread):
+                if m.get("user") == me:
+                    ours = True
+                else:
+                    ours = ours or self._mentions_me(m.get("text") or "")
+                    others.add(m.get("user") or m.get("bot_id"))
+        except SlackApiError as exc:
+            if exc.response.get("error") in PERMANENT:   # the thread is gone: never retry it
+                return False
+            raise
+        return ours and len(others) == 1
+
+    def _mentions_me(self, text: str) -> bool:
+        return bool(re.search(rf"<@{re.escape(self.bot_user)}[|>]", text))
 
     async def _unknown(self, user: str, channel: str) -> None:
         target = self.cfg.dir / "inbox" / f"sys_unknown_{user}.json"
